@@ -1,0 +1,129 @@
+namespace blood_image
+
+@derive(Copy, Eq) pub enum Win { Main }
+@derive(Copy, Eq) pub enum Msg { Prev, Next, Quit }
+
+pub struct State {
+    names: Vec<str>,
+    index: u64 = 0,
+    image: ui.ImageId = ui.ImageId.none(),
+    w: f32 = 0.0,
+    h: f32 = 0.0,
+}
+
+fn is_image(name: str) -> bool {
+    if name.starts_with(".") { return false }
+    let lower = name.lower()
+    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".qoi", ".ppm", ".tga", ".tif", ".tiff"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// Scales `w` by `h` down to fit the box, keeping the aspect ratio; never enlarges.
+fn fit(w: f32, h: f32, box_w: f32, box_h: f32) -> ui.Size {
+    let scale: f32 = 1.0
+    if w * scale > box_w { scale = box_w / w }
+    if h * scale > box_h { scale = box_h / h }
+    ui.Size { w: w * scale, h: h * scale }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let n = s.names.len()
+    match msg {
+        .Next => s.index = (s.index + 1) % n
+        .Prev => s.index = (s.index + n - 1) % n
+        .Quit => cmds.quit()
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(.Left, ui.Mods {}, .Prev)
+    v.key(.Right, ui.Mods {}, .Next)
+    v.key(.Escape, ui.Mods {}, .Quit)
+    let size = fit(s.w, s.h, v.width(), v.height() - 40.0)
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        if s.image.is_none() {
+            v.text("error", "Cannot display this image", ui.StyleId.none())
+        } else {
+            v.image("image", size, s.image)
+        }
+        v.text("caption", "${s.names[s.index]}  (${s.index + 1}/${s.names.len()})", ui.StyleId.none())
+    }
+}
+
+fn load(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(image.decode(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let dir = if args.len() > 0 { args[0].clone() } else { "." }
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? {
+            if !(e.kind is .Dir) && is_image(e.name) { names.push(e.name.clone()) }
+        }
+        if names.is_empty() {
+            std.sys.Stdio.eprintln("no images in $dir")
+            return 1
+        }
+
+        let s = State { names: move names }
+        let shown: Option<u64> = .None
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while r.next(
+            mut s,
+            { _s, mut sh => sh.window(.Main, "Image Viewer", 960.0, 720.0) },
+            { _w, s, mut v => draw(s, mut v) },
+            on,
+        ) {
+            if r.has_open_error(.Main) { return 2 }
+            if shown == .Some(s.index) { continue }
+            // One image at a time: the new one replaces the old one's texture.
+            let loaded = load(std.path.join(dir, s.names[s.index]))
+            let _ = r.with_window(.Main) { mut win =>
+                win.release_image(s.image)
+                s.image = ui.ImageId.none()
+                if loaded is .Some(img) {
+                    s.image = win.upload_image(img.pixels, img.w.to_u64(), img.h.to_u64())
+                    s.w = img.w.to_f32()
+                    s.h = img.h.to_f32()
+                }
+            }
+            shown = .Some(s.index)
+            r.invalidate(.Main)
+            r.wake_now()
+        }
+        0
+    }
+}
+
+test "right and left arrows move and wrap around" {
+    let s = State { names: ["a.png", "b.png", "c.png"] }
+    let w = ui.Scene.open<Msg>(64, 320.0, 240.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let seen: Vec<u64> = []
+    for key in [ui.KeyIn.Right, .Right, .Right, .Left] {
+        w.input_with(mut s, .Key { key }, draw, { mut s, move m, move cmds => { on(mut s, move m, mut cmds); move cmds } })
+        seen.push(s.index)
+    }
+    assert seen == [1, 2, 0, 2]
+}
+
+test "picks image files and fits them" {
+    assert is_image("a.PNG") && is_image("b.jpeg")
+    assert !is_image("notes.txt") && !is_image("._a.png")
+    let wide = fit(2000.0, 1000.0, 500.0, 500.0)
+    assert wide.w == 500.0 && wide.h == 250.0
+    let small = fit(10.0, 20.0, 500.0, 500.0)
+    assert small.w == 10.0 && small.h == 20.0
+}
