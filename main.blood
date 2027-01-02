@@ -1,14 +1,83 @@
 namespace blood_image
 
 @derive(Copy, Eq) pub enum Win { Main }
-@derive(Copy, Eq) pub enum Msg { Prev, Next, Quit }
+@derive(Copy, Eq) pub enum Msg { Prev, Next, Open { row: u64 }, Back, Wheel { dy: f32 }, Quit }
+
+const ROW_H: f32 = 28.0
 
 pub struct State {
-    names: Vec<str>,
-    index: u64 = 0,
+    root: str,
+    /// The folders opened below `root`, outermost first.
+    trail: Vec<str> = [],
+    /// The open folder's contents. List rows are `dirs`, then `names`.
+    dirs: Vec<str> = [],
+    names: Vec<str> = [],
+    unreadable: bool = false,
+    /// Whether the list is showing; otherwise the photo at `row` is.
+    listing: bool = true,
+    row: u64 = 0,
+    /// Wheel movement not yet worth a whole row.
+    wheel: f32 = 0.0,
     image: ui.ImageId = ui.ImageId.none(),
     w: f32 = 0.0,
     h: f32 = 0.0,
+}
+
+fn State.dir(s: State) -> str {
+    let dir = s.root.clone()
+    for name in s.trail { dir = std.path.join(dir, name) }
+    move dir
+}
+
+fn State.rows(s: State) -> u64 { s.dirs.len() + s.names.len() }
+
+/// The path of the photo on screen, if one is.
+fn State.photo(s: State) -> Option<str> {
+    if s.listing || s.row < s.dirs.len() || s.row >= s.rows() { return .None }
+    .Some(std.path.join(s.dir(), s.names[s.row - s.dirs.len()]))
+}
+
+fn is_dir(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if !(kind is .Symlink) { return kind is .Dir }
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads the open folder. One with only photos goes straight to the first.
+fn State.read_dir(mut s: State) needs { std.sys.Fs } {
+    s.dirs = []
+    s.names = []
+    s.row = 0
+    let dir = s.dir()
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    s.unreadable = entries is .None
+    if entries is .Some(found) {
+        for e in found {
+            if e.hidden || e.name.starts_with(".") { continue }
+            if is_dir(std.path.join(dir, e.name), e.kind) {
+                s.dirs.push(e.name.clone())
+            } else if is_image(e.name) {
+                s.names.push(e.name.clone())
+            }
+        }
+    }
+    s.dirs.sort_by { a, b => a.lower().cmp(b.lower()) }
+    s.names.sort_by { a, b => a.lower().cmp(b.lower()) }
+    s.listing = !s.dirs.is_empty() || s.names.is_empty()
+}
+
+/// Opens `root`, on the photo `first` if it names one.
+fn State.open(move root: str, first: Option<str>) -> State needs { std.sys.Fs } {
+    let s = State { root: move root }
+    s.read_dir()
+    if first is .Some(name) {
+        for i in 0..s.names.len() {
+            if s.names[i] == name {
+                s.row = s.dirs.len() + i
+                s.listing = false
+            }
+        }
+    }
+    move s
 }
 
 fn is_image(name: str) -> bool {
@@ -28,27 +97,112 @@ fn fit(w: f32, h: f32, box_w: f32, box_h: f32) -> ui.Size {
     ui.Size { w: w * scale, h: h * scale }
 }
 
-fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    let n = s.names.len()
+/// Moves the selection in the list, stopping at both ends.
+fn State.select(mut s: State, down: bool) {
+    if down && s.row + 1 < s.rows() { s.row += 1 }
+    if !down && s.row > 0 { s.row -= 1 }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let (first, n) = (s.dirs.len(), s.names.len())
     match msg {
-        .Next => s.index = (s.index + 1) % n
-        .Prev => s.index = (s.index + n - 1) % n
+        .Next => if s.listing { s.select(true) } else { s.row = first + (s.row - first + 1) % n }
+        .Prev => if s.listing { s.select(false) } else { s.row = first + (s.row - first + n - 1) % n }
+        .Open { row } => {
+            if row < first {
+                s.trail.push(s.dirs[row].clone())
+                s.read_dir()
+            } else if row < s.rows() {
+                s.row = row
+                s.listing = false
+            }
+        }
+        .Back => {
+            if !s.listing {
+                s.listing = true
+            } else if !s.trail.is_empty() {
+                let left = s.trail[s.trail.len() - 1].clone()
+                s.trail.truncate(s.trail.len() - 1)
+                s.read_dir()
+                s.listing = true
+                for i in 0..s.dirs.len() { if s.dirs[i] == left { s.row = i } }
+            }
+        }
+        .Wheel { dy } => {
+            s.wheel += dy
+            while s.wheel >= ROW_H { s.wheel -= ROW_H; s.select(true) }
+            while s.wheel <= -ROW_H { s.wheel += ROW_H; s.select(false) }
+        }
         .Quit => cmds.quit()
     }
 }
 
+/// The rows to draw when `fit` of `n` fit: centred on `row`, without running past either end.
+fn shown_rows(row: u64, n: u64, fit: u64) -> (u64, u64) {
+    if n <= fit { return (0, n) }
+    let first = if row > fit / 2 { row - fit / 2 } else { 0 }
+    if first + fit > n { first = n - fit }
+    (first, first + fit)
+}
+
 fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Quit)
+    v.key(.Backspace, ui.Mods {}, .Back)
+    if s.listing { draw_list(s, mut v) } else { draw_photo(s, mut v) }
+}
+
+fn draw_photo(s: State, mut v: ui.View<Msg>) {
     v.key(.Left, ui.Mods {}, .Prev)
     v.key(.Right, ui.Mods {}, .Next)
-    v.key(.Escape, ui.Mods {}, .Quit)
     let size = fit(s.w, s.h, v.width(), v.height() - 40.0)
+    let at = s.row - s.dirs.len()
     v.col("root", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         if s.image.is_none() {
             v.text("error", "Cannot display this image", ui.StyleId.none())
         } else {
             v.image("image", size, s.image)
         }
-        v.text("caption", "${s.names[s.index]}  (${s.index + 1}/${s.names.len()})", ui.StyleId.none())
+        v.text("caption", "${s.names[at]}  (${at + 1}/${s.names.len()})", ui.StyleId.none())
+    }
+}
+
+fn draw_list(s: State, mut v: ui.View<Msg>) {
+    v.key(.Up, ui.Mods {}, .Prev)
+    v.key(.Down, ui.Mods {}, .Next)
+    v.key(.Enter, ui.Mods {}, .Open { row: s.row })
+    let title = std.path.file_name(s.root) ?? s.root.clone()
+    for name in s.trail { title.push(" / $name") }
+    // The window's buttons, the title, the hint and the padding take 104 points.
+    let fit = std.num.max(((v.height() - 104.0) / ROW_H).to_u64(), 1)
+    let (first, end) = shown_rows(s.row, s.rows(), fit)
+    let dim = v.style(ui.Style { opacity: 0.6 })
+    let hover = ui.Color.srgb(255, 255, 255, 0.08)
+    let plain = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hover) })
+    let chosen = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.srgb(70, 120, 220, 0.6)) })
+    v.col("list", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, top: 28.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v => v.text("text", title, ui.StyleId.none()) }
+        v.col("rows", ui.Box { h: .Fill }) { mut v =>
+            if s.unreadable {
+                v.text("message", "Cannot read this folder", dim)
+            } else if s.rows() == 0 {
+                v.text("message", "No images here", dim)
+            }
+            for i in first..end {
+                let style = if i == s.row { chosen } else { plain }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v =>
+                    // Before the text, so that the whole row is clickable.
+                    v.on_click(.Open { row: i })
+                    v.text("name", if i < s.dirs.len() { "${s.dirs[i]}/" } else { s.names[i - s.dirs.len()].clone() }, ui.StyleId.none())
+                }
+            }
+        }
+        v.row("hint", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+            v.text("text", "Up/Down choose · Enter open · Backspace up · Esc quit", dim)
+        }
+    }
+    // Attaches to the list just closed.
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        if e.kind is .Wheel { dy, .. } { .Send(.Wheel { dy }) } else { .Pass }
     }
 }
 
@@ -133,32 +287,21 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let args = std.os.args()
         let path = if args.len() > 0 { args[0].clone() } else { "." }
         let (dir, first) = target(path, std.sys.Fs.stat(path)?.kind is .Dir)
-        let names: Vec<str> = []
-        for e in std.sys.Fs.list(dir)? {
-            if !(e.kind is .Dir) && is_image(e.name) { names.push(e.name.clone()) }
-        }
-        if names.is_empty() {
-            std.sys.Stdio.eprintln("no images in $dir")
-            return 1
-        }
-
-        let s = State { names: move names }
-        if first is .Some(name) {
-            for i in 0..s.names.len() { if s.names[i] == name { s.index = i } }
-        }
-        let shown: Option<u64> = .None
+        let s = State.open(move dir, first)
+        let shown: Option<str> = .None
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
         while r.next(
             mut s,
             { _s, mut sh => sh.window(.Main, "Image Viewer", 960.0, 720.0) },
             { _w, s, mut v => draw(s, mut v) },
-            on,
+            { mut s, move m, mut cmds => on(mut s, move m, mut cmds) },
         ) {
             if r.has_open_error(.Main) { return 2 }
-            if shown == .Some(s.index) { continue }
+            let photo = s.photo()
+            if shown == photo { continue }
             // One image at a time: the new one replaces the old one's texture.
-            let loaded = load(std.path.join(dir, s.names[s.index]))
+            let loaded: Option<image.Image> = if photo is .Some(path) { load(path) } else { .None }
             let _ = r.with_window(.Main) { mut win =>
                 win.release_image(s.image)
                 s.image = ui.ImageId.none()
@@ -168,7 +311,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     s.h = img.h.to_f32()
                 }
             }
-            shown = .Some(s.index)
+            shown = move photo
             r.invalidate(.Main)
             r.wake_now()
         }
@@ -176,17 +319,104 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     }
 }
 
-test "right and left arrows move and wrap around" {
-    let s = State { names: ["a.png", "b.png", "c.png"] }
+priv struct Pressed { s: State, msgs: Vec<Msg> = [] }
+
+/// Sends `inputs` to a 320 by 240 scene showing `s`, and applies the messages that result.
+priv fn send(mut s: State, move inputs: Vec<ui.Input>) needs { std.sys.Fs } {
+    let app = Pressed { s: s.clone() }
     let w = ui.Scene.open<Msg>(64, 320.0, 240.0)
     let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let seen: Vec<u64> = []
-    for key in [ui.KeyIn.Right, .Right, .Right, .Left] {
-        w.input_with(mut s, .Key { key }, draw, { mut s, move m, move cmds => { on(mut s, move m, mut cmds); move cmds } })
-        seen.push(s.index)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, { app, mut v => draw(app.s, mut v) })
+    for input in move inputs {
+        w.input_with(mut app, input, { app, mut v => draw(app.s, mut v) }, { mut app, move m, move cmds => { app.msgs.push(m); move cmds } })
     }
-    assert seen == [1, 2, 0, 2]
+    let cmds = ui.Cmds.new<Msg>()
+    for m in app.msgs { on(mut s, m, mut cmds) }
+}
+
+priv fn press(mut s: State, key: ui.KeyIn) needs { std.sys.Fs } { send(mut s, [.Key { key }]) }
+
+test "browses folders and photos with the keyboard" {
+    provide { std.sys.MemFs } {
+        for path in ["/p/b.png", "/p/A.png", "/p/notes.txt", "/p/.git/x.png", "/p/trip/1.png", "/p/trip/2.png", "/p/trip/3.png", "/p/alps/day/x.png"] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.Fs.write(path, [])?
+        }
+        std.sys.Fs.make_dir_all("/p/zero")?
+        let s = State.open("/p", .None)
+        assert s.listing && s.dirs == ["alps", "trip", "zero"] && s.names == ["A.png", "b.png"]
+
+        // Down to trip/; only photos inside, so it opens on the first, and Left/Right wrap.
+        press(mut s, .Up)
+        press(mut s, .Down)
+        press(mut s, .Enter)
+        assert s.photo() == .Some("/p/trip/1.png")
+        press(mut s, .Left)
+        assert s.photo() == .Some("/p/trip/3.png")
+        press(mut s, .Right)
+        press(mut s, .Right)
+        assert s.photo() == .Some("/p/trip/2.png")
+
+        // Back to the list on that photo, then up to the parent on trip/, and no further.
+        press(mut s, .Backspace)
+        assert s.listing && s.row == 1 && s.photo() == .None
+        press(mut s, .Backspace)
+        press(mut s, .Backspace)
+        assert s.dir() == "/p" && s.listing && s.row == 1
+
+        // An empty folder stays open and can be left again.
+        press(mut s, .Down)
+        press(mut s, .Enter)
+        assert s.dir() == "/p/zero" && s.listing && s.rows() == 0 && !s.unreadable
+        press(mut s, .Enter)
+        press(mut s, .Down)
+        press(mut s, .Backspace)
+        assert s.row == 2
+
+        // Photos follow the folders, and the list stops at its end.
+        for _i in 0..5u64 { press(mut s, .Down) }
+        press(mut s, .Enter)
+        assert s.photo() == .Some("/p/b.png")
+        press(mut s, .Right)
+        assert s.photo() == .Some("/p/A.png")
+    }
+}
+
+test "browses with the mouse" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/a")?
+        std.sys.Fs.make_dir_all("/p/b")?
+        std.sys.Fs.write("/p/b/1.png", [])?
+        let s = State.open("/p", .None)
+        // Rows start 60 points down and are 28 tall; two small scrolls add up to one row.
+        send(mut s, [.Wheel { x: 50.0, y: 100.0, dy: 15.0 }])
+        assert s.row == 0
+        send(mut s, [.Wheel { x: 50.0, y: 100.0, dy: 15.0 }])
+        assert s.row == 1
+        send(mut s, [.Wheel { x: 50.0, y: 100.0, dy: -40.0 }])
+        assert s.row == 0
+        send(mut s, [.Move { x: 50.0, y: 100.0 }, .Down { x: 50.0, y: 100.0 }, .Up { x: 50.0, y: 100.0 }])
+        assert s.photo() == .Some("/p/b/1.png")
+    }
+}
+
+test "opens on a photo, and reports a folder it cannot read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/sub")?
+        std.sys.Fs.write("/p/a.png", [])?
+        std.sys.Fs.write("/p/b.png", [])?
+        assert State.open("/p", .Some("b.png")).photo() == .Some("/p/b.png")
+        let gone = State.open("/missing", .None)
+        assert gone.listing && gone.unreadable
+    }
+}
+
+test "the list shows the rows around the selection" {
+    assert shown_rows(0, 3, 10) == (0, 3)
+    assert shown_rows(0, 100, 10) == (0, 10)
+    assert shown_rows(50, 100, 10) == (45, 55)
+    assert shown_rows(99, 100, 10) == (90, 100)
+    assert shown_rows(7, 8, 1) == (7, 8)
 }
 
 test "opens a folder, or a photo inside its folder" {
